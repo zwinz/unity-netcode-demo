@@ -29,19 +29,27 @@ namespace NetcodeDemo.Gameplay.Player
     [RequireComponent(typeof(CharacterController))]
     public class PlayerController : NetworkBehaviour
     {
-        [Header("Movement")]
-        [SerializeField] private float _moveSpeed = 2f;
+        [Header("Movement (momentum)")]
+        // Speed the moment you start moving; ramps up to _maxMoveSpeed the longer the
+        // direction is held, then resets to 0 on release.
+        [SerializeField] private float _baseMoveSpeed = 2f;
+        [SerializeField] private float _maxMoveSpeed = 6f;
+        [SerializeField] private float _acceleration = 4f;
         [SerializeField] private float _turnSpeedDegPerSec = 720f;
 
         [Header("Animation")]
-        [SerializeField] private float _walkSpeedThreshold = 0.1f;
+        [SerializeField] private float _walkSpeedThreshold = 0.1f;   // above this: not idle
+        [SerializeField] private float _runSpeedThreshold = 4f;      // above this: play Run
         [SerializeField] private float _animCrossFadeSeconds = 0.12f;
 
-        [Header("Attack")]
-        [SerializeField] private float _attackCooldownSeconds = 0.6f;
-        // How long the Attack state owns the animator before locomotion resumes. Baked to
-        // the attack clip's length at setup time so it plays out fully at natural speed.
-        [SerializeField] private float _attackDurationSeconds = 0.5f;
+        [Header("Attack / Combo")]
+        // Minimum gap between combo hits — also the fastest you can chain.
+        [SerializeField] private float _attackCooldownSeconds = 0.35f;
+        // If no follow-up click lands within this window, the combo restarts from hit 1.
+        [SerializeField] private float _comboResetWindow = 1f;
+        // How long each attack state owns the animator (baked to each clip's length).
+        [SerializeField] private float _attack01Duration = 0.83f;
+        [SerializeField] private float _attack02Duration = 0.83f;
         [SerializeField] private float _attackCrossFadeSeconds = 0.05f;
 
         [Header("Melee")]
@@ -54,20 +62,24 @@ namespace NetcodeDemo.Gameplay.Player
         // has no transitions between them.
         private static readonly int IdleState = Animator.StringToHash("Idle");
         private static readonly int WalkState = Animator.StringToHash("Walk");
-        private static readonly int AttackState = Animator.StringToHash("Attack");
+        private static readonly int RunState = Animator.StringToHash("Run");
+        private static readonly int Attack01State = Animator.StringToHash("Attack01");
+        private static readonly int Attack02State = Animator.StringToHash("Attack02");
 
         private CharacterController _characterController;
         private Animator _animator;
         private Vector2 _pendingInput;
 
         private Vector3 _lastPosition;
-        private bool _isWalkingAnim;
+        private int _currentLocoState;   // hash of the active locomotion state
+        private float _currentSpeed;     // server-side momentum speed
 
         // Attack state. _isAttacking / _attackHoldUntil are per-peer visual bookkeeping;
         // _lastAttackServerTime is the server-only cooldown gate.
         private bool _isAttacking;
         private float _attackHoldUntil;
         private double _lastAttackServerTime = double.NegativeInfinity;
+        private int _comboStep;   // server-only: steps 0,1 -> Attack01; step 2 -> Attack02 (finisher)
 
         private void Awake()
         {
@@ -78,7 +90,8 @@ namespace NetcodeDemo.Gameplay.Player
         public override void OnNetworkSpawn()
         {
             _lastPosition = transform.position;
-            _isWalkingAnim = false;
+            _currentLocoState = IdleState;
+            _currentSpeed = 0f;
 
             // Enter idle explicitly — a direct state play, not a transition.
             if (_animator != null) _animator.Play(IdleState, 0, 0f);
@@ -108,11 +121,16 @@ namespace NetcodeDemo.Gameplay.Player
         private void RequestAttackRpc()
         {
             double now = Time.timeAsDouble;
-            if (now - _lastAttackServerTime < _attackCooldownSeconds) return; // still cooling down
+            if (now - _lastAttackServerTime < _attackCooldownSeconds) return; // too soon to chain
+
+            // Advance the 3-hit combo, or restart it if the chain window lapsed. Steps 0
+            // and 1 are the light attack (Attack01); step 2 is the finisher (Attack02),
+            // after which it wraps back to 0.
+            _comboStep = (now - _lastAttackServerTime > _comboResetWindow) ? 0 : (_comboStep + 1) % 3;
             _lastAttackServerTime = now;
 
             PerformMeleeHit();
-            PlayAttackRpc();
+            PlayAttackRpc(_comboStep);
         }
 
         /// <summary>
@@ -135,13 +153,15 @@ namespace NetcodeDemo.Gameplay.Player
             }
         }
 
-        /// <summary>Server -> everyone. Play the one-shot attack swing on every peer.</summary>
+        /// <summary>Server -> everyone. Play the combo swing (Attack01, or Attack02 on the finisher).</summary>
         [Rpc(SendTo.Everyone)]
-        private void PlayAttackRpc()
+        private void PlayAttackRpc(int comboStep)
         {
+            bool finisher = comboStep == 2;
             _isAttacking = true;
-            _attackHoldUntil = Time.time + _attackDurationSeconds;
-            if (_animator != null) _animator.CrossFadeInFixedTime(AttackState, _attackCrossFadeSeconds);
+            _attackHoldUntil = Time.time + (finisher ? _attack02Duration : _attack01Duration);
+            if (_animator != null)
+                _animator.CrossFadeInFixedTime(finisher ? Attack02State : Attack01State, _attackCrossFadeSeconds);
         }
 
         private void SampleAndSendInput()
@@ -178,24 +198,33 @@ namespace NetcodeDemo.Gameplay.Player
             if (!IsServer) return;
 
             var direction = new Vector3(_pendingInput.x, 0f, _pendingInput.y);
+            bool hasInput = direction.sqrMagnitude > 0.0001f;
 
-            // Server-authoritative movement.
-            _characterController.Move(direction * (_moveSpeed * Time.fixedDeltaTime));
-
-            // Server-authoritative facing: turn toward the movement direction. The
-            // NetworkTransform replicates this rotation to every client.
-            if (direction.sqrMagnitude > 0.0001f)
+            // Momentum: while a direction is held, ramp speed from base up to the clamp;
+            // the longer it's held the faster it goes. Release resets to a standstill.
+            if (hasInput)
             {
+                if (_currentSpeed < _baseMoveSpeed) _currentSpeed = _baseMoveSpeed;
+                _currentSpeed = Mathf.Min(_maxMoveSpeed, _currentSpeed + _acceleration * Time.fixedDeltaTime);
+
+                _characterController.Move(direction.normalized * (_currentSpeed * Time.fixedDeltaTime));
+
+                // Face the movement direction; NetworkTransform replicates the rotation.
                 var target = Quaternion.LookRotation(direction, Vector3.up);
                 transform.rotation = Quaternion.RotateTowards(
                     transform.rotation, target, _turnSpeedDegPerSec * Time.fixedDeltaTime);
             }
+            else
+            {
+                _currentSpeed = 0f;
+            }
         }
 
         /// <summary>
-        /// Picks idle vs walk from the character's observed planar speed and plays that
-        /// state directly on the Animator. Only fires on a state change so the crossfade
-        /// isn't restarted every frame.
+        /// Picks idle / walk / run from the character's observed planar speed and plays
+        /// that state directly on the Animator (no state-machine transitions). Because
+        /// momentum ramps the real speed, faster holds cross the run threshold and swap to
+        /// the run clip. Only fires on a state change so the crossfade isn't restarted.
         /// </summary>
         private void UpdateLocomotionAnimation()
         {
@@ -204,26 +233,22 @@ namespace NetcodeDemo.Gameplay.Player
             var delta = transform.position - _lastPosition;
             _lastPosition = transform.position;
             delta.y = 0f;
-
             float speed = Time.deltaTime > 0f ? delta.magnitude / Time.deltaTime : 0f;
-            bool shouldWalk = speed > _walkSpeedThreshold;
 
             if (_isAttacking)
             {
                 if (Time.time < _attackHoldUntil) return; // let the swing own the animator
-
-                // Swing finished: resume locomotion, forcing a crossfade back to the
-                // right state (Idle/Walk) since the attack left the animator elsewhere.
                 _isAttacking = false;
-                _isWalkingAnim = shouldWalk;
-                _animator.CrossFadeInFixedTime(shouldWalk ? WalkState : IdleState, _animCrossFadeSeconds);
-                return;
+                _currentLocoState = 0;                    // force a crossfade back to locomotion
             }
 
-            if (shouldWalk == _isWalkingAnim) return;
+            int target = speed < _walkSpeedThreshold ? IdleState
+                       : speed < _runSpeedThreshold ? WalkState
+                       : RunState;
 
-            _isWalkingAnim = shouldWalk;
-            _animator.CrossFadeInFixedTime(shouldWalk ? WalkState : IdleState, _animCrossFadeSeconds);
+            if (target == _currentLocoState) return;
+            _currentLocoState = target;
+            _animator.CrossFadeInFixedTime(target, _animCrossFadeSeconds);
         }
     }
 }
