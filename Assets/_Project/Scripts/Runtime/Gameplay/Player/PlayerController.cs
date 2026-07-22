@@ -3,6 +3,7 @@ using Unity.Netcode;
 using UnityEngine;
 using UnityEngine.InputSystem;
 using NetcodeDemo.Gameplay.Combat;
+using NetcodeDemo.Gameplay.Cameras;
 
 namespace NetcodeDemo.Gameplay.Player
 {
@@ -156,7 +157,13 @@ namespace NetcodeDemo.Gameplay.Player
             if (keyboard.sKey.isPressed || keyboard.downArrowKey.isPressed) y -= 1f;
             if (keyboard.wKey.isPressed || keyboard.upArrowKey.isPressed) y += 1f;
 
-            SubmitInputRpc(new Vector2(x, y));
+            // Make input camera-relative (Souls-style): rotate the raw WASD vector by the
+            // camera's yaw so "forward" is always away from the camera. The server then
+            // receives a world-space direction and stays the sole simulator.
+            float camYaw = PlayerCameraDirector.Instance != null ? PlayerCameraDirector.Instance.Yaw : 0f;
+            var world = Quaternion.Euler(0f, camYaw, 0f) * new Vector3(x, 0f, y);
+
+            SubmitInputRpc(new Vector2(world.x, world.z));
         }
 
         /// <summary>Owner -> server. The server stores the latest input to simulate.</summary>
