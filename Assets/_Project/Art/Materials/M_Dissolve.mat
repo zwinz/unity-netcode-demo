@@ -33,8 +33,8 @@ Material:
         m_Offset: {x: 0, y: 0}
     m_Ints: []
     m_Floats:
-    - _DissolveAmount: 0.28
-    - _EdgeWidth: 0.12
+    - _DissolveAmount: 0
+    - _EdgeWidth: 0.0957
     m_Colors:
     - _BaseColor: {r: 1, g: 1, b: 1, a: 1}
     - _EdgeColor: {r: 1, g: 0.4, b: 0, a: 1}
