@@ -1,3 +1,4 @@
+using System.Collections;
 using System.Collections.Generic;
 using Unity.Netcode;
 using UnityEngine;
@@ -57,6 +58,10 @@ namespace NetcodeDemo.Gameplay.Player
         [SerializeField] private float _attackRange = 1.8f;
         // Vertical centre of the hit sphere, relative to the character's feet.
         [SerializeField] private float _attackHeight = 1f;
+        // When the hit lands within each swing, as a fraction of the clip (0 = on press,
+        // 1 = end). Tunable per attack so the damage syncs to the visible strike.
+        [SerializeField, Range(0f, 1f)] private float _attack01HitNormalizedTime = 0.1f;
+        [SerializeField, Range(0f, 1f)] private float _attack02HitNormalizedTime = 0.2f;
 
         // Animator state names, hashed once. These are played directly; the controller
         // has no transitions between them.
@@ -129,8 +134,21 @@ namespace NetcodeDemo.Gameplay.Player
             _comboStep = (now - _lastAttackServerTime > _comboResetWindow) ? 0 : (_comboStep + 1) % 3;
             _lastAttackServerTime = now;
 
-            PerformMeleeHit();
+            // Land the hit partway through the swing (normalized time * clip length),
+            // not on the button press, so damage syncs to the visible strike.
+            bool finisher = _comboStep == 2;
+            float clip = finisher ? _attack02Duration : _attack01Duration;
+            float norm = finisher ? _attack02HitNormalizedTime : _attack01HitNormalizedTime;
+            StartCoroutine(DelayedMeleeHit(Mathf.Clamp01(norm) * clip));
+
             PlayAttackRpc(_comboStep);
+        }
+
+        /// <summary>Server-only: apply the melee hit after the swing's wind-up delay.</summary>
+        private IEnumerator DelayedMeleeHit(float delay)
+        {
+            if (delay > 0f) yield return new WaitForSeconds(delay);
+            if (IsServer && IsSpawned) PerformMeleeHit();
         }
 
         /// <summary>
